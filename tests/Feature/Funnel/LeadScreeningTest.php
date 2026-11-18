@@ -9,6 +9,7 @@ use App\Constants\LeadState;
 use App\Constants\LeadTransitionReason;
 use App\Constants\QuestionType;
 use App\Events\Lead\LeadCreated;
+use App\Listeners\Lead\ScreenCreatedLead;
 use App\Livewire\Funnel\FunnelRunner;
 use App\Models\Funnel;
 use App\Models\FunnelQuestion;
@@ -18,6 +19,8 @@ use App\Models\Lead;
 use App\Models\LeadStateLog;
 use App\Models\PublicSession;
 use App\Services\LeadScreeningService;
+use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
+use Illuminate\Support\Facades\DB;
 use Livewire\Livewire;
 use Tests\Feature\FeatureTest;
 
@@ -225,5 +228,38 @@ class LeadScreeningTest extends FeatureTest
         LeadCreated::dispatch($lead->fresh());
 
         $this->assertSame(1, LeadStateLog::query()->where('lead_id', $lead->id)->count());
+    }
+
+    /**
+     * Ticket #5: Der Pruefjob wartet auf den Commit der anlegenden
+     * Transaktion. Liefe er vorher, faende der Worker den Lead nicht -- so sind
+     * Lead 2089 und Lead 2688 live ungeprueft in `neu` liegengeblieben.
+     */
+    public function test_the_check_waits_for_the_commit_of_the_creating_transaction(): void
+    {
+        $lead = $this->newLead();
+        $stateInsideTransaction = null;
+
+        DB::transaction(function () use ($lead, &$stateInsideTransaction): void {
+            LeadCreated::dispatch($lead);
+
+            $stateInsideTransaction = $lead->fresh()->lead_state;
+        });
+
+        $this->assertSame(LeadState::NEU, $stateInsideTransaction, 'Die Pruefung lief vor dem Commit.');
+        $this->assertSame(LeadState::VERFUEGBAR, $lead->fresh()->lead_state, 'Die Pruefung lief nach dem Commit nicht.');
+    }
+
+    /**
+     * Ticket #5: Ein vorübergehender Fehler soll nicht endgueltig sein. Die
+     * Pruefung ist wiederholbar, also darf sie wiederholt werden.
+     */
+    public function test_the_check_is_retried_instead_of_dying_on_the_first_failure(): void
+    {
+        $listener = app(ScreenCreatedLead::class);
+
+        $this->assertInstanceOf(ShouldQueueAfterCommit::class, $listener);
+        $this->assertGreaterThan(1, $listener->tries);
+        $this->assertNotEmpty($listener->backoff);
     }
 }
